@@ -1,6 +1,7 @@
 import { useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { BULK_BATCH_SIZE, createBulkJob, nextBulkBatch, settleBulkBatch, isBulkActive } from "../lib/bulk-cleanup";
 import { defaultScanDates } from "../lib/scan-dates";
 import {
   useFetcher,
@@ -22,17 +23,14 @@ import {
 // ACTION
 // ======================================================
 
-export async function action({
-  request,
-}) {
-  const { admin, session } =
-    await authenticate.admin(
-      request
-    );
+export async function action({ request }) {
+  const { admin, session } = await authenticate.admin(request);
+  const formData = await request.formData();
+  const result = await cleanupAction(admin, session, formData);
+  return { ...result, batchRequestId: formData.get("batchRequestId") || null };
+}
 
-  const formData =
-    await request.formData();
-
+async function cleanupAction(admin, session, formData) {
   const intent =
     formData.get("intent");
 
@@ -237,7 +235,8 @@ export async function action({
           )
       );
 
-    if (selectedTargets.length > 25) return { error: "Select up to 25 items per fulfillment batch. Rescan after each batch." };
+    if (selectedIds.length > BULK_BATCH_SIZE || selectedTargets.length > BULK_BATCH_SIZE) return { error: "Select up to 25 items per fulfillment batch." };
+    if (new Set(selectedIds).size !== selectedIds.length || selectedTargets.length !== selectedIds.length) return { error: "Selection does not exactly match the signed preview. Scan again." };
 
     if (
       !selectedTargets.length
@@ -384,7 +383,71 @@ export default function CleanupPage() {
   useEffect(() => { setDates(defaultScanDates(new Date())); }, []);
 
 
-  const loading = fetcher.state !== "idle";
+  const bulkFetcher = useFetcher();
+  const [job, setJob] = useState(null);
+  const inFlight = useRef(null);
+  const bulkActive = isBulkActive(job);
+  const loading = fetcher.state !== "idle" || bulkActive;
+  const bulkCounts = { fulfilled: 0, skipped: 0, errors: 0 };
+  for (const row of job?.results || []) {
+    if (row.result === "FULFILLED") bulkCounts.fulfilled++;
+    else if (row.result === "SKIPPED") bulkCounts.skipped++;
+    else bulkCounts.errors++;
+  }
+
+  useEffect(() => {
+    if (!job) return;
+    const pending = inFlight.current;
+    if (pending) {
+      if (bulkFetcher.state !== "idle") { pending.sawBusy = true; return; }
+      const response = bulkFetcher.data;
+      if (response?.batchRequestId !== pending.id && !pending.sawBusy) return;
+      inFlight.current = null;
+      setJob(current => settleBulkBatch(current, pending.ids,
+        response?.batchRequestId === pending.id ? response : null));
+      return;
+    }
+    if (job.phase !== "running" || bulkFetcher.state !== "idle" || fetcher.state !== "idle") return;
+    const ids = nextBulkBatch(job);
+    if (!ids.length) return;
+    const id = globalThis.crypto.randomUUID();
+    inFlight.current = { id, ids, sawBusy: false };
+    const form = new FormData();
+    form.set("intent", "fulfill");
+    form.set("previewToken", job.previewToken);
+    form.set("batchRequestId", id);
+    ids.forEach(target => form.append("selectedTarget", target));
+    const stopUnconfirmed = () => {
+      if (inFlight.current?.id !== id) return;
+      inFlight.current = null;
+      setJob(current => settleBulkBatch(current, ids, null));
+    };
+    try {
+      Promise.resolve(bulkFetcher.submit(form, { method: "post" })).catch(stopUnconfirmed);
+    } catch { stopUnconfirmed(); }
+  }, [job, bulkFetcher.state, bulkFetcher.data, bulkFetcher.submit, fetcher.state]);
+
+  useEffect(() => {
+    if (!bulkActive) return;
+    const warn = event => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [bulkActive]);
+
+  function startBulk() {
+    if (loading || job || !data?.previewToken || !data?.eligible?.length) return;
+    const count = data.eligible.length;
+    if (!window.confirm(`Fulfill ALL ${count} reviewed eligible fee lines in ${data.shop}?\n\nThis performs real fulfillments in batches of up to 25. Only approved fee lines are eligible; customer notifications stay disabled. This cannot be undone by cancelling. Keep this page open. Continue?`)) return;
+    setJob(createBulkJob(data.eligible, data.previewToken, data.shop));
+  }
+
+  function pauseBulk() {
+    setJob(current => current?.phase === "running" ? { ...current, phase: inFlight.current ? "pausing" : "paused", message: "Pause requested; an in-flight batch will finish." } : current);
+  }
+  function cancelBulk() {
+    if (!window.confirm("Stop remaining batches? Completed fulfillments will not be undone.")) return;
+    setJob(current => isBulkActive(current) ? { ...current, phase: inFlight.current ? "cancelling" : "cancelled", message: "Cancellation requested. Scan again before restarting." } : current);
+  }
 
   const eligible =
     data?.eligible || [];
@@ -464,7 +527,11 @@ export default function CleanupPage() {
               marginTop: "16px",
             }}
           >
-            <fetcher.Form method="post">
+            <fetcher.Form method="post" onSubmit={event => {
+              if (bulkActive || fetcher.state !== "idle") { event.preventDefault(); return; }
+              if (job?.results.length && !window.confirm("Start a fresh scan? Export the bulk results first if you need a copy.")) { event.preventDefault(); return; }
+              setJob(null);
+            }}>
               <input
                 type="hidden"
                 name="intent"
@@ -554,7 +621,7 @@ export default function CleanupPage() {
                     loading
                   }
                 >
-                  {loading
+                  {bulkActive ? "Bulk cleanup in progress" : loading
                     ? "Scanning..."
                     : "Scan Orders"}
                 </PrimaryButton>
@@ -741,7 +808,7 @@ export default function CleanupPage() {
                     "4px",
                 }}
               >
-                Only selected Navidium / Dropship lines can be fulfilled. Select up to 25 items per batch, then rescan.
+                Only reviewed Navidium / Dropship lines can be fulfilled. Select up to 25 items manually, or fulfill all reviewed eligible items in sequential batches. Each item is revalidated before fulfillment.
                 Normal product merchandise is ignored.
               </div>
             </div>
@@ -751,6 +818,7 @@ export default function CleanupPage() {
               onSubmit={(
                 event
               ) => {
+                if (loading || job) { event.preventDefault(); return; }
                 const form =
                   event.currentTarget;
 
@@ -832,7 +900,7 @@ export default function CleanupPage() {
                 <PrimaryButton
                   type="submit"
                   disabled={
-                    loading
+                    loading || !!job
                   }
                 >
                   {loading
@@ -840,8 +908,13 @@ export default function CleanupPage() {
                     : "Fulfill Selected Items"}
                 </PrimaryButton>
 
+                <PrimaryButton type="button" disabled={loading || !!job} onClick={startBulk}>
+                  Fulfill All {eligible.length} Eligible Items
+                </PrimaryButton>
+
                 <SecondaryButton
                   type="button"
+                  disabled={loading || !!job}
                   onClick={() =>
                     setAllCheckboxes(
                       true
@@ -853,6 +926,7 @@ export default function CleanupPage() {
 
                 <SecondaryButton
                   type="button"
+                  disabled={loading || !!job}
                   onClick={() =>
                     setAllCheckboxes(
                       false
@@ -863,6 +937,30 @@ export default function CleanupPage() {
                 </SecondaryButton>
               </div>
             </fetcher.Form>
+          </s-section>
+        )}
+
+        {job && (
+          <s-section>
+            <s-heading>Bulk Cleanup Progress</s-heading>
+            <p>Store: <strong>{job.shop}</strong> · Status: <strong>{job.phase}</strong></p>
+            <p>{job.offset} of {job.ids.length} reviewed items have confirmed results · {Math.ceil(job.offset / BULK_BATCH_SIZE)} of {Math.ceil(job.ids.length / BULK_BATCH_SIZE)} batches returned.</p>
+            <progress max={job.ids.length} value={job.offset} style={{ width: "100%", height: 16 }} />
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(125px, 1fr))", gap: 12, marginTop: 12 }}>
+              <SummaryCard label="Fulfilled" value={bulkCounts.fulfilled} tone="success" />
+              <SummaryCard label="Skipped" value={bulkCounts.skipped} tone="warning" />
+              <SummaryCard label="Errors" value={bulkCounts.errors} tone={bulkCounts.errors ? "critical" : "neutral"} />
+              <SummaryCard label="No confirmed result" value={job.ids.length - job.offset} />
+            </div>
+            <p>{job.message || "Processing one batch at a time. Keep this page open; do not run another cleanup simultaneously."}</p>
+            <p>Pause or cancel takes effect after the in-flight batch. If the page reloads or the connection fails, scan again before continuing. This job is not stored on the server.</p>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              {job.phase === "running" && <SecondaryButton type="button" onClick={pauseBulk}>Pause after current batch</SecondaryButton>}
+              {job.phase === "paused" && <PrimaryButton type="button" onClick={() => setJob(current => ({ ...current, phase: "running", message: "" }))}>Resume remaining items</PrimaryButton>}
+              {bulkActive && job.phase !== "cancelling" && <SecondaryButton type="button" onClick={cancelBulk}>Cancel remaining batches</SecondaryButton>}
+              <SecondaryButton type="button" disabled={!job.results.length} onClick={() => downloadCsv(job.results, "fulfillment-cleanup-bulk-results.csv")}>Export Confirmed Results CSV</SecondaryButton>
+            </div>
+            {!bulkActive && <p>Run a fresh scan to review any remaining eligible items before fulfilling again.</p>}
           </s-section>
         )}
 
