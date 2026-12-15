@@ -1,7 +1,9 @@
+import { useRouteError } from "react-router";
+import { boundary } from "@shopify/shopify-app-react-router/server";
+import { useEffect, useState } from "react";
+import { defaultScanDates } from "../lib/scan-dates";
 import {
-  Form,
-  useActionData,
-  useNavigation,
+  useFetcher,
 } from "react-router";
 
 import {
@@ -23,7 +25,7 @@ import {
 export async function action({
   request,
 }) {
-  const { admin } =
+  const { admin, session } =
     await authenticate.admin(
       request
     );
@@ -60,8 +62,7 @@ export async function action({
       ) === "on";
 
     if (
-      !startDate ||
-      !endDate
+      !/^\d{4}-\d{2}-\d{2}$/.test(startDate || "") || !/^\d{4}-\d{2}-\d{2}$/.test(endDate || "") || !Number.isFinite(Date.parse(startDate)) || !Number.isFinite(Date.parse(endDate)) || new Date(startDate).toISOString().slice(0, 10) !== startDate || new Date(endDate).toISOString().slice(0, 10) !== endDate
     ) {
       return {
         error:
@@ -104,8 +105,9 @@ export async function action({
         .toISOString()
         .slice(0, 10);
 
-    const result =
-      await scanTargets(
+    let result;
+    try {
+      result = await scanTargets(
         admin,
         {
           startDate,
@@ -115,16 +117,23 @@ export async function action({
           includeDropship,
         }
       );
+    } catch (error) {
+      console.error(`[cleanup] Scan failed for ${session.shop}:`, error?.message);
+      return { error: `Scan failed for ${session.shop}: ${error?.message || "Unknown Shopify API error"}` };
+    }
 
     const previewToken =
       result.eligible.length
         ? createPreviewToken(
-            result.eligible
+            result.eligible, session.shop
           )
         : null;
 
     return {
       mode: "scan",
+      diagnostics: result.diagnostics,
+      shop: session.shop,
+      scopeWarning: !session.scope?.split(",").includes("read_all_orders") ? "Historical order access (read_all_orders) is not confirmed. Orders older than 60 days may be missing." : null,
 
       filters: {
         startDate,
@@ -183,7 +192,7 @@ export async function action({
     try {
       reviewedTargets =
         readPreviewToken(
-          previewToken
+          previewToken, session.shop
         );
     } catch (error) {
       return {
@@ -228,6 +237,8 @@ export async function action({
           )
       );
 
+    if (selectedTargets.length > 25) return { error: "Select up to 25 items per fulfillment batch. Rescan after each batch." };
+
     if (
       !selectedTargets.length
     ) {
@@ -243,6 +254,7 @@ export async function action({
       const target
       of selectedTargets
     ) {
+      try {
       const verification =
         await verifyTarget(
           admin,
@@ -312,13 +324,10 @@ export async function action({
         });
       }
 
-      await new Promise(
-        (resolve) =>
-          setTimeout(
-            resolve,
-            500
-          )
-      );
+      } catch (error) {
+        results.push({ ...target, result: "ERROR", message: error?.message || "Shopify request failed; rescan before retrying." });
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
     }
 
     return {
@@ -369,15 +378,13 @@ export async function action({
 // ======================================================
 
 export default function CleanupPage() {
-  const data =
-    useActionData();
+  const fetcher = useFetcher();
+  const data = fetcher.data;
+  const [dates, setDates] = useState(() => defaultScanDates(new Date(), true));
+  useEffect(() => { setDates(defaultScanDates(new Date())); }, []);
 
-  const navigation =
-    useNavigation();
 
-  const loading =
-    navigation.state !==
-    "idle";
+  const loading = fetcher.state !== "idle";
 
   const eligible =
     data?.eligible || [];
@@ -457,7 +464,7 @@ export default function CleanupPage() {
               marginTop: "16px",
             }}
           >
-            <Form method="post">
+            <fetcher.Form method="post">
               <input
                 type="hidden"
                 name="intent"
@@ -478,11 +485,8 @@ export default function CleanupPage() {
                   <input
                     type="date"
                     name="startDate"
-                    defaultValue={
-                      data?.filters
-                        ?.startDate ||
-                      "2026-01-01"
-                    }
+                    value={dates.startDate}
+                    onChange={event => setDates(old => ({ ...old, startDate: event.target.value }))}
                     required
                     style={
                       inputStyle
@@ -496,11 +500,8 @@ export default function CleanupPage() {
                   <input
                     type="date"
                     name="endDate"
-                    defaultValue={
-                      data?.filters
-                        ?.endDate ||
-                      "2026-08-31"
-                    }
+                    value={dates.endDate}
+                    onChange={event => setDates(old => ({ ...old, endDate: event.target.value }))}
                     required
                     style={
                       inputStyle
@@ -509,6 +510,7 @@ export default function CleanupPage() {
                 </FieldCard>
               </div>
 
+              <div style={{ marginTop: 8, fontSize: 12 }}>Defaults to January 1 through today in your browser. Scan dates use UTC and include the selected end date.</div>
               <div
                 style={{
                   marginTop:
@@ -557,7 +559,7 @@ export default function CleanupPage() {
                     : "Scan Orders"}
                 </PrimaryButton>
               </div>
-            </Form>
+            </fetcher.Form>
           </div>
         </s-section>
 
@@ -601,6 +603,11 @@ export default function CleanupPage() {
               <s-heading>
                 Scan Summary
               </s-heading>
+              <p>Store: <strong>{data.shop}</strong></p>
+              <p>{data.diagnostics?.ordersScanned ?? 0} orders scanned · {data.diagnostics?.fulfillmentOrders ?? 0} visible fulfillment orders · {data.diagnostics?.matchedLines ?? 0} matching pending fee lines · {data.diagnostics?.unapprovedFeeLines ?? 0} unapproved fee-like lines</p>
+              {data.scopeWarning && <p style={alertStyle}>{data.scopeWarning}</p>}
+              {data.diagnostics?.ordersWithoutVisibleFulfillmentOrders > 0 && <p>{data.diagnostics.ordersWithoutVisibleFulfillmentOrders} order(s) have no visible fulfillment orders. Check fulfillment location access or routing.</p>}
+              {data.summary.eligible === 0 && <p>No eligible items were found in the visible data. Review the diagnostic counts and exceptions before concluding there is no backlog.</p>}
 
               <div
                 style={{
@@ -734,12 +741,12 @@ export default function CleanupPage() {
                     "4px",
                 }}
               >
-                Only selected Navidium / Dropship lines can be fulfilled.
+                Only selected Navidium / Dropship lines can be fulfilled. Select up to 25 items per batch, then rescan.
                 Normal product merchandise is ignored.
               </div>
             </div>
 
-            <Form
+            <fetcher.Form
               method="post"
               onSubmit={(
                 event
@@ -765,6 +772,11 @@ export default function CleanupPage() {
                   return;
                 }
 
+                if (selectedCount > 25) {
+                  event.preventDefault();
+                  window.alert("Select at most 25 items per batch.");
+                  return;
+                }
                 const confirmed =
                   window.confirm(
                     `Fulfill ${selectedCount} selected reviewed item${selectedCount === 1 ? "" : "s"}?\n\nOnly the selected Navidium / Dropship line items will be fulfilled. Normal merchandise will not be included.`
@@ -798,6 +810,7 @@ export default function CleanupPage() {
                 }}
               >
                 <SelectableResultsTable
+                  key={data.previewToken}
                   rows={
                     eligible
                   }
@@ -835,7 +848,7 @@ export default function CleanupPage() {
                     )
                   }
                 >
-                  Select All
+                  Select First 25
                 </SecondaryButton>
 
                 <SecondaryButton
@@ -849,7 +862,7 @@ export default function CleanupPage() {
                   Deselect All
                 </SecondaryButton>
               </div>
-            </Form>
+            </fetcher.Form>
           </s-section>
         )}
 
@@ -1465,9 +1478,9 @@ function setAllCheckboxes(
     );
 
   checkboxes.forEach(
-    (checkbox) => {
+    (checkbox, index) => {
       checkbox.checked =
-        checked;
+        checked && index < 25;
     }
   );
 }
@@ -1569,7 +1582,7 @@ function SelectableResultsTable({
 
         <tbody>
           {rows.map(
-            (row) => (
+            (row, index) => (
               <tr
                 key={
                   row
@@ -1588,7 +1601,7 @@ function SelectableResultsTable({
                       row
                         .fulfillmentLineItemId
                     }
-                    defaultChecked
+                    defaultChecked={index < 25}
                   />
                 </td>
 
@@ -2045,3 +2058,5 @@ const tdStyle = {
   verticalAlign:
     "top",
 };
+export function ErrorBoundary() { return boundary.error(useRouteError()); }
+export const headers = (args) => boundary.headers(args);

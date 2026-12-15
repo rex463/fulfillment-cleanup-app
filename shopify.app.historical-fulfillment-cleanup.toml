@@ -14,7 +14,7 @@ redirect_urls = [ "https://fulfillment-cleanup-app.onrender.com/auth/callback" ]
 [webhooks]
 api_version = "2026-10"
 [[webhooks.subscriptions]]
-topics = ["orders/create"]
+topics = ["fulfillment_orders/order_routing_complete"]
 uri = "/webhooks/orders/create"
 
 

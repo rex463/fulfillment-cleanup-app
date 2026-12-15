@@ -46,7 +46,7 @@ api_version = "2026-10"
 
   [[webhooks.subscriptions]]
   uri = "/webhooks/orders/create"
-  topics = [ "orders/create" ]
+  topics = [ "fulfillment_orders/order_routing_complete" ]
 
 [auth]
 redirect_urls = [ "https://example.com/api/auth" ]

@@ -1,4 +1,6 @@
-import { Form, useActionData, useLoaderData, useNavigation } from "react-router";
+import { useRouteError } from "react-router";
+import { boundary } from "@shopify/shopify-app-react-router/server";
+import { useFetcher, useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
 import {
   getAutoFulfillSettings,
@@ -72,22 +74,22 @@ function StatusPill({ status }) {
 
 export default function AutoFulfill() {
   const { settings, logs } = useLoaderData();
-  const actionData = useActionData();
-  const navigation = useNavigation();
-  const saving = navigation.state === "submitting";
+  const fetcher = useFetcher();
+  const actionData = fetcher.data;
+  const saving = fetcher.state !== "idle";
 
   return (
     <s-page heading="Auto Fulfill">
       <s-section heading="Automation settings">
         <s-paragraph>
-          Automatically fulfills only approved Navidium Package Assurance and Drop Ship fee line items when a new order is created. Regular merchandise is left unfulfilled. Customer fulfillment notifications remain off.
+          Automatically fulfills only approved Navidium Package Assurance and Drop Ship fee line items when fulfillment routing is complete. Regular merchandise is left unfulfilled. Customer fulfillment notifications remain off.
         </s-paragraph>
 
-        <Form method="post">
+        <fetcher.Form method="post">
           <div style={{ display: "grid", gap: 16, marginTop: 18, maxWidth: 680 }}>
             <label style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
               <input name="enabled" type="checkbox" defaultChecked={settings.enabled} style={{ marginTop: 4 }} />
-              <span><strong>Enable Auto Fulfill</strong><br/><span style={{ color: "#616161" }}>Process matching line items automatically on new orders.</span></span>
+              <span><strong>Enable Auto Fulfill</strong><br/><span style={{ color: "#616161" }}>Process matching line items when Shopify finishes routing new orders.</span></span>
             </label>
 
             <div style={{ borderTop: "1px solid #ddd", paddingTop: 16 }}>
@@ -106,10 +108,10 @@ export default function AutoFulfill() {
             {actionData?.saved && <div style={{ padding: 12, background: "#e3f1df", borderRadius: 8 }}>{actionData.message}</div>}
 
             <div>
-              <s-button type="submit" variant="primary" {...(saving ? { loading: true } : {})}>Save settings</s-button>
+              <button type="submit" disabled={saving} style={{background: "#303030", color: "white", border: 0, borderRadius: 8, padding: "10px 16px"}}>{saving ? "Saving…" : "Save settings"}</button>
             </div>
           </div>
-        </Form>
+        </fetcher.Form>
       </s-section>
 
       <s-section heading="Current status">
@@ -167,3 +169,6 @@ export default function AutoFulfill() {
     </s-page>
   );
 }
+
+export function ErrorBoundary() { return boundary.error(useRouteError()); }
+export const headers = (args) => boundary.headers(args);
